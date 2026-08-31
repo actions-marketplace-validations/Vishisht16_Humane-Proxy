@@ -8,9 +8,61 @@ Requires: pip install humane-proxy[mcp]
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import os
 
 logger = logging.getLogger("humane_proxy.mcp")
+
+MCP_TOKEN_ENV = "HUMANE_PROXY_ADMIN_KEY"
+MCP_DEFAULT_HOST = "127.0.0.1"
+
+
+def _is_public_bind_host(host: str) -> bool:
+    """Return whether an HTTP bind host may be reachable beyond localhost."""
+    normalized = (host or "").strip()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+
+    if not normalized:
+        return True
+    if normalized.lower() == "localhost":
+        return False
+
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return True
+
+    return not address.is_loopback
+
+
+def _get_mcp_auth_provider():
+    """Return a FastMCP auth provider when HTTP MCP auth is configured.
+
+    Uses ``StaticTokenVerifier``, which accepts a fixed bearer token —
+    clients must send ``Authorization: Bearer <token>``.  (Older code
+    imported a ``BearerTokenAuth`` class that no fastmcp release actually
+    exports, so setting the token crashed the server at import time.)
+    """
+    token = os.environ.get(MCP_TOKEN_ENV, "").strip()
+    if not token:
+        return None
+
+    try:
+        from fastmcp.server.auth.providers.jwt import (  # type: ignore[import]
+            StaticTokenVerifier,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{MCP_TOKEN_ENV} is set, but this FastMCP version does not expose "
+            "StaticTokenVerifier. Upgrade fastmcp (>=2.11) to use HTTP MCP auth."
+        ) from exc
+
+    return StaticTokenVerifier(
+        tokens={token: {"client_id": "humane-proxy-admin", "scopes": []}}
+    )
+
 
 try:
     from fastmcp import FastMCP  # type: ignore[import]
@@ -23,9 +75,30 @@ except ImportError:
 # MCP app instance
 # ---------------------------------------------------------------------------
 
+_pipeline = None
+
+
+def _get_pipeline():
+    """Return the process-level SafetyPipeline singleton.
+
+    Previously every ``check_message_safety`` call constructed a fresh
+    ``SafetyPipeline`` (and with Stage 2 enabled, re-encoded the anchor
+    sentences) — hundreds of milliseconds of avoidable per-call setup.
+    """
+    global _pipeline
+    if _pipeline is None:
+        from humane_proxy.config import get_config
+        from humane_proxy.classifiers.pipeline import SafetyPipeline
+        _pipeline = SafetyPipeline(get_config())
+    return _pipeline
+
+
 if _MCP_AVAILABLE:
+    auth_provider = _get_mcp_auth_provider()
+    mcp_kwargs = {"auth": auth_provider} if auth_provider is not None else {}
     mcp = FastMCP(
-        "humane-proxy"
+        "humane-proxy",
+        **mcp_kwargs,
     )
 
     @mcp.tool()
@@ -48,12 +121,7 @@ if _MCP_AVAILABLE:
             ``{"safe": bool, "category": str, "score": float, "triggers": list,
                "stage_reached": int, "should_escalate": bool, ...}``
         """
-        from humane_proxy.config import get_config
-        from humane_proxy.classifiers.pipeline import SafetyPipeline
-
-        config = get_config()
-        pipeline = SafetyPipeline(config)
-        result = await pipeline.classify(message, session_id)
+        result = await _get_pipeline().classify(message, session_id=session_id)
         return result.to_dict()
 
     @mcp.tool()
@@ -71,17 +139,9 @@ if _MCP_AVAILABLE:
             ``{"spike_detected": bool, "trend": str, "window_scores": list,
                "category_counts": dict, "message_count": int}``
         """
-        from humane_proxy.risk.trajectory import analyze
+        from humane_proxy.risk.trajectory import snapshot, to_dict
 
-        # Analyze with a neutral message to get current state.
-        result = analyze(session_id, 0.0, "safe")
-        return {
-            "spike_detected": result.spike_detected,
-            "trend": result.trend,
-            "window_scores": result.window_scores,
-            "category_counts": result.category_counts,
-            "message_count": result.message_count,
-        }
+        return to_dict(snapshot(session_id))
 
     @mcp.tool()
     async def list_recent_escalations(
@@ -103,36 +163,12 @@ if _MCP_AVAILABLE:
         list[dict]
             List of escalation records.
         """
-        import json
-        import sqlite3
-        from humane_proxy.escalation.local_db import _get_db_path
+        from humane_proxy.escalation.query import normalize_escalation_query
+        from humane_proxy.storage.factory import get_store
 
-        conn = sqlite3.connect(_get_db_path(), check_same_thread=False)
-        try:
-            if category:
-                rows = conn.execute(
-                    "SELECT * FROM escalations WHERE category=? ORDER BY timestamp DESC LIMIT ?",
-                    (category, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM escalations ORDER BY timestamp DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-        finally:
-            conn.close()
-
-        cols = ["id", "session_id", "category", "risk_score", "triggers",
-                "timestamp", "message_hash", "stage_reached", "reasoning"]
-        result = []
-        for row in rows:
-            rec = dict(zip(cols, row))
-            try:
-                rec["triggers"] = json.loads(rec["triggers"])
-            except Exception:
-                pass
-            result.append(rec)
-        return result
+        limit, category = normalize_escalation_query(limit, category)
+        store = get_store()
+        return store.query(category=category, limit=limit, offset=0)
 
 else:
     mcp = None  # type: ignore[assignment]
@@ -148,7 +184,7 @@ def serve() -> None:
     mcp.run()
 
 
-def serve_http(host: str = "0.0.0.0", port: int = 3000) -> None:
+def serve_http(host: str = MCP_DEFAULT_HOST, port: int = 3000) -> None:
     """Start the MCP server in Streamable HTTP mode.
 
     This exposes the MCP tools over HTTP, making the server compatible
@@ -158,7 +194,7 @@ def serve_http(host: str = "0.0.0.0", port: int = 3000) -> None:
     Parameters
     ----------
     host:
-        Bind address (default ``"0.0.0.0"``).
+        Bind address (default ``"127.0.0.1"``).
     port:
         Bind port (default ``3000``).
     """
@@ -166,6 +202,12 @@ def serve_http(host: str = "0.0.0.0", port: int = 3000) -> None:
         raise RuntimeError(
             "MCP server requires fastmcp. Install with: pip install humane-proxy[mcp]"
         )
+    if _is_public_bind_host(host) and not os.environ.get(MCP_TOKEN_ENV, "").strip():
+        logger.warning(
+            "Starting HTTP MCP on public host %s without %s. "
+            "Set a bearer token before exposing this server beyond localhost.",
+            host,
+            MCP_TOKEN_ENV,
+        )
     assert mcp is not None
     mcp.run(transport="http", host=host, port=port)
-

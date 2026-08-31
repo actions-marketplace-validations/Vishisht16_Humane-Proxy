@@ -4,7 +4,7 @@ import pytest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from humane_proxy.middleware.interceptor import app, _pipeline
+from humane_proxy.middleware.interceptor import app, _pipeline, _extract_last_user_message
 
 client = TestClient(app)
 
@@ -93,3 +93,172 @@ class TestErrorHandling:
             "session_id": "test-empty-v2",
         })
         assert resp.status_code == 400
+
+    def test_empty_request_body_returns_400(self):
+        resp = client.post(
+            "/chat",
+             content="",
+             headers={"Content-Type": "application/json"},
+        )
+
+        assert resp.status_code == 400
+
+        data = resp.json()
+        assert data["status"] == "error"
+        assert "valid JSON" in data["message"]
+
+    def test_messages_is_not_a_list(self):
+        resp = client.post("/chat", json={
+            "session_id": "test-malformed-v2",
+            "messages": "not a list",
+        })
+        assert resp.status_code == 400
+        assert resp.json()["status"] == "error"
+
+    def test_message_item_is_not_a_dict(self):
+        resp = client.post("/chat", json={
+            "session_id": "test-malformed-v2",
+            "messages": ["just a string"],
+        })
+        assert resp.status_code == 400
+        assert resp.json()["status"] == "error"
+
+    def test_message_content_is_not_a_string(self):
+        resp = client.post("/chat", json={
+            "session_id": "test-malformed-v2",
+            "messages": [{"role": "user", "content": {"key": "value"}}],
+        })
+        assert resp.status_code == 400
+        assert resp.json()["status"] == "error"
+
+class TestExtractLastUserMessage:
+    def test_multiple_user_messages_uses_last(self):
+        payload = {
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": [{"type": "text", "text": "second"}]},
+            ]
+        }
+        assert _extract_last_user_message(payload) == "second"
+
+    def test_string_content(self):
+        payload = {
+            "messages": [
+                {"role": "user", "content": "Hello world"}
+            ]
+        }
+        assert _extract_last_user_message(payload) == "Hello world"
+
+    def test_list_content_text_only(self):
+        payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hello"},
+                        {"type": "text", "text": "world"}
+                    ]
+                }
+            ]
+        }
+        assert _extract_last_user_message(payload) == "Hello world"
+
+    def test_list_content_mixed(self):
+        payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is in"},
+                        {"type": "image_url", "image_url": {"url": "http://example.com/img.png"}},
+                        {"type": "text", "text": "this image?"}
+                    ]
+                }
+            ]
+        }
+        assert _extract_last_user_message(payload) == "What is in this image?"
+
+    def test_no_user_message(self):
+        payload = {
+            "messages": [
+                {"role": "system", "content": "System prompt"},
+                {"role": "assistant", "content": "Hello"}
+            ]
+        }
+        assert _extract_last_user_message(payload) == ""
+
+    def test_invalid_messages_type(self):
+        assert _extract_last_user_message({"messages": "not a list"}) == ""
+
+    def test_invalid_message_type_in_list(self):
+        payload = {
+            "messages": [
+                "not a dict",
+                {"role": "user", "content": "Valid"}
+            ]
+        }
+        assert _extract_last_user_message(payload) == "Valid"
+
+
+class TestEnvReadAtRequestTime:
+    """LLM_API_URL/KEY used to be read at import time, so setting them after
+    the module loaded (the normal case when following the README) had no
+    effect until the process restarted."""
+
+    def test_llm_url_set_after_import_is_honored(self, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from fastapi.testclient import TestClient
+        from humane_proxy.middleware import interceptor
+
+        monkeypatch.setenv("LLM_API_URL", "https://upstream.example/v1/chat")
+        monkeypatch.setenv("LLM_API_KEY", "sk-test")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"ok": True}
+
+        client = TestClient(interceptor.app, raise_server_exceptions=False)
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock,
+                   return_value=mock_resp) as mock_post:
+            resp = client.post("/chat", json={
+                "session_id": "env-late",
+                "messages": [{"role": "user", "content": "hello there"}],
+            })
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert mock_post.call_args.args[0] == "https://upstream.example/v1/chat"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer sk-test"
+
+
+class TestNoRawUpstreamBodies:
+    """Non-JSON upstream responses must not be echoed to clients (#33)."""
+
+    def test_raw_field_absent_from_error_response(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from fastapi.testclient import TestClient
+        from humane_proxy.middleware import interceptor
+
+        monkeypatch.setenv("LLM_API_URL", "https://upstream.example/v1/chat")
+        monkeypatch.setenv("LLM_API_KEY", "sk-test")
+
+        upstream = MagicMock()
+        upstream.status_code = 502
+        upstream.json.side_effect = ValueError("not json")
+        upstream.text = "<html>internal gateway secrets</html>"
+
+        client = TestClient(interceptor.app, raise_server_exceptions=False)
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock,
+                   return_value=upstream):
+            resp = client.post("/chat", json={
+                "session_id": "raw-body-sess",
+                "messages": [{"role": "user", "content": "hello there"}],
+            })
+
+        assert resp.status_code == 502
+        body = resp.json()
+        assert "raw" not in body
+        assert "gateway secrets" not in resp.text
+        assert body["status"] == "error"

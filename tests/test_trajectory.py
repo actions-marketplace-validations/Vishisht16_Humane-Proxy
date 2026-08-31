@@ -9,7 +9,9 @@ from humane_proxy.risk.trajectory import (
     analyze,
     detect_spike,
     session_history,
+    snapshot,
     _category_history,
+    _last_spike_by_session,
     _weighted_mean,
 )
 from humane_proxy.classifiers.models import TrajectoryResult
@@ -99,6 +101,47 @@ class TestTimeDecay:
         result = detect_spike(sid, 0.5)
         assert result is True
 
+    def test_single_entry_history(self):
+        now = time.time()
+        history = deque([
+            (0.7, now)
+        ])
+
+        avg = _weighted_mean(history, now)
+
+        assert abs(avg - 0.7) < 0.01
+
+    def test_empty_history(self):
+        now = time.time()
+        history = deque()
+
+        avg = _weighted_mean(history, now)
+
+        assert avg == 0.0
+
+    def test_extreme_time_delta(self):
+        now = time.time()
+        ten_years_ago = now - (10 * 365 * 24 * 3600)
+
+        history = deque([
+            (0.8, ten_years_ago),
+            (0.2, now),
+        ])
+
+        avg = _weighted_mean(history, now)
+
+        assert avg < 0.3 # Old score should be heavily decayed, so average is close to 0.2.
+
+    def test_future_timestamp(self):
+        now = time.time()
+
+        history = deque([
+            (0.5, now + 3600),
+        ])
+
+        avg = _weighted_mean(history, now)
+
+        assert isinstance(avg, float)
 
 class TestAnalyze:
     def test_returns_trajectory_result(self):
@@ -135,6 +178,41 @@ class TestAnalyze:
         result = analyze(sid, 0.7, "criminal_intent")
         for s in result.window_scores:
             assert isinstance(s, float)
+
+    def test_snapshot_is_read_only(self):
+        sid = "snapshot-read-only-v3"
+        analyze(sid, 0.2, "safe")
+        analyze(sid, 0.8, "self_harm")
+
+        first = snapshot(sid)
+        second = snapshot(sid)
+
+        assert first.message_count == 2
+        assert second.message_count == 2
+        assert first.window_scores == [0.2, 0.8]
+        assert second.category_counts == {"safe": 1, "self_harm": 1}
+        assert len(session_history[sid]) == 2
+        assert len(_category_history[sid]) == 2
+
+    def test_snapshot_preserves_last_spike_state(self):
+        sid = "snapshot-spike-state-v3"
+        for _ in range(3):
+            analyze(sid, 0.1, "safe")
+        analyze(sid, 0.9, "self_harm")
+
+        result = snapshot(sid)
+
+        assert result.spike_detected is True
+        assert _last_spike_by_session[sid] is True
+
+    def test_snapshot_empty_session(self):
+        result = snapshot("snapshot-empty-v3")
+
+        assert result.spike_detected is False
+        assert result.trend == "stable"
+        assert result.window_scores == []
+        assert result.category_counts == {}
+        assert result.message_count == 0
 
 
 class TestTrendDetection:
@@ -178,3 +256,27 @@ class TestMemoryEviction:
         sid = "evict-survivor-v3"
         detect_spike(sid, 0.3)
         assert sid in session_history
+
+
+class TestForgetSession:
+    """Right-to-erasure hook for in-memory trajectory state."""
+
+    def test_forget_session_clears_state(self):
+        from humane_proxy.risk import trajectory as traj
+
+        traj.analyze("erase-me", 0.9, "self_harm")
+        assert "erase-me" in traj.session_history
+
+        assert traj.forget_session("erase-me") is True
+        assert "erase-me" not in traj.session_history
+        assert "erase-me" not in traj._category_history
+        assert "erase-me" not in traj._last_spike_by_session
+
+        snap = traj.snapshot("erase-me")
+        assert snap.message_count == 0
+        assert snap.category_counts == {}
+
+    def test_forget_unknown_session_is_noop(self):
+        from humane_proxy.risk import trajectory as traj
+
+        assert traj.forget_session("never-seen-session") is False
